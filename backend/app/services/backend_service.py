@@ -64,6 +64,10 @@ from app.utils.astronomy import datetime_to_mjd
 _logger = get_logger("backend")
 
 DEFAULT_COLD_MISS_RATE_LIMIT_PER_MIN = 30
+# CPU priority tiers (lower value = higher priority):
+# Interactive click-to-extract spectrum requests get higher priority than heavier
+# multi-epoch sky-patch archival co-adds so user clicks stay responsive even when
+# viewport or background prewarm patch jobs saturate the CPU worker pool.
 CPU_PRIORITY_SPECTRUM = 0
 CPU_PRIORITY_SKY_PATCH = 10
 DEFAULT_CPU_STARVATION_THRESHOLD_S = 2.0
@@ -137,6 +141,13 @@ class _AgingPrioritySemaphore:
             self._in_use = max(0, self._in_use - 1)
             return
 
+        # Pure priority ordering could starve lower-priority sky-patch jobs indefinitely
+        # if higher-priority spectrum requests keep arriving while the CPU pool is full.
+        # To prevent starvation, any waiter queued >= `starvation_threshold_s` is promoted
+        # to tier 0 (ignoring its original priority) and dispatched oldest-first.
+        # Because elapsed wait time (`now - waiter.enqueued_at`) changes continuously, a
+        # static FIFO or fixed priority heap would go stale; scanning `_waiters` whenever
+        # a slot opens up recomputes each job's starvation state against `now`.
         now = time.monotonic()
         best_idx = 0
         # Sort key: (starvation_tier [0=starved, 1=normal], effective_priority, enqueued_at, seq)
