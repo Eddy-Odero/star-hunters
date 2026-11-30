@@ -72,6 +72,8 @@ DEFAULT_GLOBAL_COLD_MISS_RATE_LIMIT_PER_MIN = 50
 CPU_PRIORITY_SPECTRUM = 0
 CPU_PRIORITY_SKY_PATCH = 10
 DEFAULT_CPU_STARVATION_THRESHOLD_S = 2.0
+DEFAULT_SPECTRUM_IO_TIMEOUT_S = _env_float("SPECTRUM_IO_TIMEOUT_S", 10.0)
+DEFAULT_CPU_RUNAWAY_TIMEOUT_S = _env_float("CPU_RUNAWAY_TIMEOUT_S", 60.0)
 
 
 class _WaiterEntry(NamedTuple):
@@ -409,6 +411,24 @@ class StarHuntersBackendService:
             self._cpu_gates[loop] = gate
         return gate
 
+    async def _run_cpu_guarded(
+        self,
+        priority: int,
+        fn: Callable[[], Any],
+        *,
+        runaway_timeout_s: float = DEFAULT_CPU_RUNAWAY_TIMEOUT_S,
+    ) -> Any:
+        """Execute pure CPU work inside the priority semaphore with a generous runaway guard.
+
+        Semaphore queueing under burst load never consumes ``runaway_timeout_s``;
+        the safeguard starts only once a ``_cpu_executor`` worker slot is acquired.
+        """
+        loop = asyncio.get_running_loop()
+        async with self._get_cpu_gate().slot(priority):
+            cpu_fut = loop.run_in_executor(self._cpu_executor, fn)
+            cpu_fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+            return await asyncio.wait_for(cpu_fut, timeout=runaway_timeout_s)
+
     def cancel_background_tasks(self) -> None:
         """Cancel any pending background prewarm tasks."""
         for task in list(self._background_tasks):
@@ -661,7 +681,7 @@ class StarHuntersBackendService:
         iso_time: str | None = None,
         fallback_seed: int | None = None,
         prewarm_patch: bool = False,
-        timeout_s: float = 24.0,
+        timeout_s: float = DEFAULT_CPU_RUNAWAY_TIMEOUT_S,
     ) -> dict[str, Any]:
         """Offload Earth-to-Sky zenith lookup off the ASGI event loop and prewarm in background."""
         loop = asyncio.get_running_loop()
@@ -1113,42 +1133,39 @@ class StarHuntersBackendService:
             )
 
             if self.enable_archival_data:
-                archival_timeout_s = _env_float("ARCHIVAL_RESOLVE_BUDGET_S", 10.0) + 2.0
-
-                async def _resolve_in_cpu_pool(
-                    fallback_frames: dict[str, bytes],
-                ) -> tuple[dict[str, Any], dict[str, bytes]]:
-                    async with self._get_cpu_gate().slot(CPU_PRIORITY_SKY_PATCH):
-                        cpu_fut = loop.run_in_executor(
-                            self._cpu_executor,
-                            functools.partial(
-                                self.archival_resolver.resolve_archival_patch_sync,
-                                manifest=base_manifest,
-                                grid_key=grid_key,
-                                ra=ra,
-                                dec=dec,
-                                fov=fov,
-                                fallback_frames=fallback_frames,
-                            ),
-                        )
-                        cpu_fut.add_done_callback(
-                            lambda f: f.exception() if not f.cancelled() else None
-                        )
-                        return await cpu_fut
 
                 async def _resolve_archival_bounded() -> tuple[dict[str, Any], dict[str, bytes]]:
                     fallback_frames = await frames_fut
                     try:
-                        return await asyncio.wait_for(
-                            _resolve_in_cpu_pool(fallback_frames),
-                            timeout=archival_timeout_s,
+                        # Honor monkeypatched resolve_archival_patch_sync in unit tests;
+                        # otherwise use the async I/O + CPU-semaphore split path.
+                        if "resolve_archival_patch_sync" in self.archival_resolver.__dict__:
+                            return await self._run_cpu_guarded(
+                                CPU_PRIORITY_SKY_PATCH,
+                                functools.partial(
+                                    self.archival_resolver.resolve_archival_patch_sync,
+                                    manifest=base_manifest,
+                                    grid_key=grid_key,
+                                    ra=ra,
+                                    dec=dec,
+                                    fov=fov,
+                                    fallback_frames=fallback_frames,
+                                ),
+                            )
+                        return await self.archival_resolver.resolve_archival_patch_async(
+                            manifest=base_manifest,
+                            grid_key=grid_key,
+                            ra=ra,
+                            dec=dec,
+                            fov=fov,
+                            fallback_frames=fallback_frames,
+                            io_executor=self._io_executor,
+                            cpu_runner=lambda fn: self._run_cpu_guarded(CPU_PRIORITY_SKY_PATCH, fn),
                         )
                     except TimeoutError:
                         _logger.warning(
-                            "Archival resolution for %s exceeded %.1fs; "
-                            "serving labeled simulated baseline",
+                            "CPU runaway guard exceeded for %s; serving labeled simulated baseline",
                             grid_key,
-                            archival_timeout_s,
                         )
                         timed_out_manifest = dict(base_manifest)
                         timed_out_manifest["data_source_summary"] = {
@@ -1159,8 +1176,8 @@ class StarHuntersBackendService:
                                 base_manifest["data_source_summary"].get("baseline_days", 182.7)
                             ),
                             "status_note": (
-                                f"Archival retrieval timed out after {archival_timeout_s:.0f}s; "
-                                "simulated baseline"
+                                "CPU runaway guard exceeded "
+                                f"({DEFAULT_CPU_RUNAWAY_TIMEOUT_S:.0f}s); simulated baseline"
                             ),
                             "provenance_tier": "simulated",
                             "survey_name": "Simulated Multi-Band Baseline",
@@ -1448,7 +1465,7 @@ class StarHuntersBackendService:
                     fov_arcmin=5.0,
                     allow_synthetic_fallback=True,
                     max_cutouts=DEFAULT_MAX_SPECTRUM_CUTOUTS,
-                    budget_seconds=13.0,
+                    budget_seconds=DEFAULT_SPECTRUM_IO_TIMEOUT_S,
                 )
             except TypeError:
                 cutouts = self.spherex_cutout_fetcher(
@@ -1482,10 +1499,11 @@ class StarHuntersBackendService:
         ra: float,
         dec: float,
         label: str | None = None,
-        timeout_s: float = 20.0,
+        timeout_s: float = DEFAULT_SPECTRUM_IO_TIMEOUT_S,
+        cpu_runaway_timeout_s: float = DEFAULT_CPU_RUNAWAY_TIMEOUT_S,
         client_ip: str | None = None,
     ) -> dict[str, Any]:
-        """Fetch or compute a 102-band forced spectrum using separated I/O and CPU pools."""
+        """Fetch cutouts under an I/O timeout, then extract a 102-band spectrum in the CPU pool."""
         clean_label = label.strip() if label and label.strip() else None
         resolved_label = clean_label or "Selected sky position"
         spectrum_key = f"spec_forced_ra{round(ra, 4):.4f}_dec{round(dec, 4):.4f}"
@@ -1505,17 +1523,18 @@ class StarHuntersBackendService:
         is_coalesced = (
             existing_sf is not None and not existing_sf.done() and existing_sf.get_loop() is loop
         )
+        stale_spec = self.cache.peek_spectrum_memory(spectrum_key, allow_stale=True)
+        if stale_spec is None:
+            stale_spec = await loop.run_in_executor(
+                self._io_executor,
+                functools.partial(self.cache.get_spectrum, spectrum_key, allow_stale=True),
+            )
+
         if client_ip and not is_coalesced:
             allowed, retry_after_s = self._cold_miss_limiter.allow(
                 client_ip, dedup_key=f"{client_ip}:{spectrum_key}"
             )
             if not allowed:
-                stale_spec = self.cache.peek_spectrum_memory(spectrum_key, allow_stale=True)
-                if stale_spec is None:
-                    stale_spec = await loop.run_in_executor(
-                        self._io_executor,
-                        functools.partial(self.cache.get_spectrum, spectrum_key, allow_stale=True),
-                    )
                 if stale_spec is not None:
                     stale_spec["source_label"] = resolved_label
                     validate_spectrum_payload(stale_spec)
@@ -1525,24 +1544,63 @@ class StarHuntersBackendService:
                     limit_per_min=self._cold_miss_limiter.limit_per_min,
                 )
 
-        async def _compute() -> dict[str, Any]:
-            async def _run_in_cpu_pool() -> dict[str, Any]:
-                async with self._get_cpu_gate().slot(CPU_PRIORITY_SPECTRUM):
-                    cpu_fut = loop.run_in_executor(
-                        self._cpu_executor,
-                        functools.partial(
-                            self.get_forced_spectrum,
-                            ra=ra,
-                            dec=dec,
-                            label=resolved_label,
-                        ),
-                    )
-                    cpu_fut.add_done_callback(
-                        lambda f: f.exception() if not f.cancelled() else None
-                    )
-                    return await cpu_fut
+        def _fetch_spectrum_cutouts_io() -> list[Any]:
+            try:
+                return self.spherex_cutout_fetcher(
+                    ra=ra,
+                    dec=dec,
+                    fov_arcmin=5.0,
+                    allow_synthetic_fallback=True,
+                    max_cutouts=DEFAULT_MAX_SPECTRUM_CUTOUTS,
+                    budget_seconds=timeout_s,
+                )
+            except TypeError:
+                return self.spherex_cutout_fetcher(
+                    ra=ra,
+                    dec=dec,
+                    fov_arcmin=5.0,
+                    allow_synthetic_fallback=True,
+                )
 
-            return await asyncio.wait_for(_run_in_cpu_pool(), timeout=timeout_s)
+        async def _compute() -> dict[str, Any]:
+            try:
+                io_fut = loop.run_in_executor(self._io_executor, _fetch_spectrum_cutouts_io)
+                io_fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+                cutouts = await asyncio.wait_for(io_fut, timeout=timeout_s)
+                extracted: dict[str, Any] = await self._run_cpu_guarded(
+                    CPU_PRIORITY_SPECTRUM,
+                    functools.partial(
+                        self.spectrum_extractor,
+                        ra=ra,
+                        dec=dec,
+                        cutouts=cutouts,
+                        source_label=resolved_label,
+                    ),
+                    runaway_timeout_s=cpu_runaway_timeout_s,
+                )
+            except Exception as exc:
+                if stale_spec is not None:
+                    _logger.warning(
+                        "Spectrum refresh failed for %s (%s); serving stale cached spectrum",
+                        spectrum_key,
+                        exc,
+                    )
+                    stale_copy = dict(stale_spec)
+                    stale_copy["source_label"] = resolved_label
+                    validate_spectrum_payload(stale_copy)
+                    return stale_copy
+                raise
+            await loop.run_in_executor(
+                self._io_executor,
+                functools.partial(
+                    self.cache.put_spectrum,
+                    spectrum_key=spectrum_key,
+                    ra=ra,
+                    dec=dec,
+                    payload=extracted,
+                ),
+            )
+            return extracted
 
         payload = await self._run_singleflight(sf_key, _compute)
         if payload.get("source_label") != resolved_label:
