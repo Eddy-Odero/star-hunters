@@ -746,16 +746,17 @@ class LifespanCacheAndPresetsTests(unittest.TestCase):
 
         from app.services.backend_service import compute_max_concurrent_coadds
 
-        # Readable ~2/3 formula: reserved_for_io = max(1, total // 3)
+        # Reserve 1 core for I/O when total < 6, and cap I/O reservation at 2 cores for >= 6
         self.assertEqual(compute_max_concurrent_coadds(1), 1)
         self.assertEqual(compute_max_concurrent_coadds(2), 1)
         self.assertEqual(compute_max_concurrent_coadds(4), 3)
+        self.assertEqual(compute_max_concurrent_coadds(5), 4)
         self.assertEqual(compute_max_concurrent_coadds(6), 4)
         self.assertEqual(compute_max_concurrent_coadds(7), 5)
         self.assertEqual(compute_max_concurrent_coadds(8), 6)
-        self.assertEqual(compute_max_concurrent_coadds(10), 7)
-        self.assertEqual(compute_max_concurrent_coadds(12), 8)
-        self.assertEqual(compute_max_concurrent_coadds(16), 11)
+        self.assertEqual(compute_max_concurrent_coadds(10), 8)
+        self.assertEqual(compute_max_concurrent_coadds(12), 10)
+        self.assertEqual(compute_max_concurrent_coadds(16), 14)
 
     def test_dual_precision_sqlite_encoding_and_zero_recompression(self) -> None:
         meta = SHOWCASE_TARGETS["wise_0855"]
