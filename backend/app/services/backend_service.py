@@ -65,6 +65,7 @@ _logger = get_logger("backend")
 
 DEFAULT_COLD_MISS_RATE_LIMIT_PER_MIN = 12
 DEFAULT_GLOBAL_COLD_MISS_RATE_LIMIT_PER_MIN = 50
+DEFAULT_IP_AGGREGATE_COLD_MISS_RATE_LIMIT_PER_MIN = 30
 # CPU priority tiers (lower value = higher priority):
 # Interactive click-to-extract spectrum requests get higher priority than heavier
 # multi-epoch sky-patch archival co-adds so user clicks stay responsive even when
@@ -192,27 +193,58 @@ class ColdMissRateLimitError(Exception):
 
 
 class ColdMissRateLimiter:
-    """Thread-safe per-IP and global 60s sliding-window rate limiter for cold misses."""
+    """Thread-safe 60s sliding-window cold-miss limiter (session, per-IP, and global).
+
+    Requests carrying a valid session ID get their own bucket (``limit_per_min``) so users
+    sharing one NAT address do not starve each other. Every cold miss, session or not, also
+    counts toward an aggregate per-IP ceiling (``ip_aggregate_limit_per_min``) so rotating
+    sessions cannot bypass the IP guard. Requests without a valid session use the strict
+    per-IP bucket (``limit_per_min``).
+    """
 
     def __init__(
         self,
         limit_per_min: int,
         global_limit_per_min: int = 0,
+        ip_aggregate_limit_per_min: int = 0,
     ) -> None:
         self.limit_per_min = max(0, int(limit_per_min))
         self.global_limit_per_min = max(0, int(global_limit_per_min))
+        self.ip_aggregate_limit_per_min = max(0, int(ip_aggregate_limit_per_min))
         self._lock = threading.Lock()
         self._events: dict[str, deque[float]] = {}
         self._global_events: deque[float] = deque()
         self._recent_dedup: dict[str, float] = {}
 
-    def allow(self, client_ip: str, *, dedup_key: str | None = None) -> tuple[bool, float]:
-        """Record a cold miss if under per-IP and global quotas."""
-        if self.limit_per_min <= 0 and self.global_limit_per_min <= 0:
+    def _check(self, key: str, limit: int, now: float, cutoff: float) -> float | None:
+        """Return retry-after seconds when ``key`` is full, else ``None`` (no recording)."""
+        dq = self._events.get(key)
+        if dq is None:
+            return None
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+        if len(dq) >= limit:
+            return max(1.0, 60.0 - (now - dq[0]))
+        return None
+
+    def allow(
+        self,
+        client_ip: str,
+        *,
+        dedup_key: str | None = None,
+        session_id: str | None = None,
+    ) -> tuple[bool, float]:
+        """Record a cold miss if under session/IP, aggregate, and global quotas."""
+        if (
+            self.limit_per_min <= 0
+            and self.global_limit_per_min <= 0
+            and self.ip_aggregate_limit_per_min <= 0
+        ):
             return True, 0.0
         now = time.monotonic()
         cutoff = now - 60.0
-        key = client_ip or "unknown"
+        ip = client_ip or "unknown"
+        primary_key = f"sid:{session_id}" if session_id else ip
         with self._lock:
             if dedup_key:
                 prev_ts = self._recent_dedup.get(dedup_key)
@@ -230,20 +262,22 @@ class ColdMissRateLimiter:
                     retry_after = max(1.0, 60.0 - (now - self._global_events[0]))
                     return False, retry_after
 
+            if len(self._events) > 4096:
+                stale_keys = [k for k, dq in self._events.items() if not dq or dq[-1] <= cutoff]
+                for k in stale_keys:
+                    self._events.pop(k, None)
+
+            checks: list[tuple[str, int]] = []
             if self.limit_per_min > 0:
-                if len(self._events) > 4096:
-                    stale_ips = [
-                        ip for ip, dq in self._events.items() if not dq or dq[-1] <= cutoff
-                    ]
-                    for ip in stale_ips:
-                        self._events.pop(ip, None)
-                dq = self._events.setdefault(key, deque())
-                while dq and dq[0] <= cutoff:
-                    dq.popleft()
-                if len(dq) >= self.limit_per_min:
-                    retry_after = max(1.0, 60.0 - (now - dq[0]))
+                checks.append((primary_key, self.limit_per_min))
+            if self.ip_aggregate_limit_per_min > 0:
+                checks.append((f"agg:{ip}", self.ip_aggregate_limit_per_min))
+            for key, limit in checks:
+                retry_after = self._check(key, limit, now, cutoff)
+                if retry_after is not None:
                     return False, retry_after
-                dq.append(now)
+            for key, _ in checks:
+                self._events.setdefault(key, deque()).append(now)
 
             if self.global_limit_per_min > 0:
                 self._global_events.append(now)
@@ -380,7 +414,23 @@ class StarHuntersBackendService:
                 global_limit = DEFAULT_GLOBAL_COLD_MISS_RATE_LIMIT_PER_MIN
         else:
             global_limit = DEFAULT_GLOBAL_COLD_MISS_RATE_LIMIT_PER_MIN
-        self._cold_miss_limiter = ColdMissRateLimiter(cold_limit, global_limit_per_min=global_limit)
+        raw_agg = os.environ.get("COLD_MISS_IP_AGGREGATE_RATE_LIMIT_PER_MIN", "").strip()
+        if cold_limit == 0:
+            ip_aggregate_limit = 0
+        else:
+            try:
+                ip_aggregate_limit = (
+                    max(0, int(raw_agg))
+                    if raw_agg
+                    else DEFAULT_IP_AGGREGATE_COLD_MISS_RATE_LIMIT_PER_MIN
+                )
+            except ValueError:
+                ip_aggregate_limit = DEFAULT_IP_AGGREGATE_COLD_MISS_RATE_LIMIT_PER_MIN
+        self._cold_miss_limiter = ColdMissRateLimiter(
+            cold_limit,
+            global_limit_per_min=global_limit,
+            ip_aggregate_limit_per_min=ip_aggregate_limit,
+        )
         _logger.info(
             "StarHuntersBackendService initialized (enable_archival_data=%s, cpu_workers=%d, "
             "io_workers=%d, cold_miss_limit=%d/min)",
@@ -823,6 +873,7 @@ class StarHuntersBackendService:
         fov: float = 5.0,
         live_catalogs: bool = True,
         client_ip: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         """Asynchronously resolve catalog overlays with single-flight coalescing.
 
@@ -857,7 +908,7 @@ class StarHuntersBackendService:
         )
         if client_ip and live_catalogs and not is_coalesced:
             allowed, retry_after_s = self._cold_miss_limiter.allow(
-                client_ip, dedup_key=f"{client_ip}:{grid_key}"
+                client_ip, dedup_key=f"{session_id or client_ip}:{grid_key}", session_id=session_id
             )
             if not allowed:
                 stale_cat = await loop.run_in_executor(
@@ -990,6 +1041,7 @@ class StarHuntersBackendService:
         fov: float = 5.0,
         live_catalogs: bool = True,
         client_ip: str | None = None,
+        session_id: str | None = None,
         user_agent: str | None = None,
     ) -> dict[str, Any]:
         """Asynchronously resolve, validate, and cache a sky-patch manifest and frames.
@@ -1048,7 +1100,7 @@ class StarHuntersBackendService:
         )
         if client_ip and not is_coalesced:
             allowed, retry_after_s = self._cold_miss_limiter.allow(
-                client_ip, dedup_key=f"{client_ip}:{grid_key}"
+                client_ip, dedup_key=f"{session_id or client_ip}:{grid_key}", session_id=session_id
             )
             if not allowed:
                 if stale_manifest is not None:
@@ -1502,6 +1554,7 @@ class StarHuntersBackendService:
         timeout_s: float = DEFAULT_SPECTRUM_IO_TIMEOUT_S,
         cpu_runaway_timeout_s: float = DEFAULT_CPU_RUNAWAY_TIMEOUT_S,
         client_ip: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         """Fetch cutouts under an I/O timeout, then extract a 102-band spectrum in the CPU pool."""
         clean_label = label.strip() if label and label.strip() else None
@@ -1532,7 +1585,9 @@ class StarHuntersBackendService:
 
         if client_ip and not is_coalesced:
             allowed, retry_after_s = self._cold_miss_limiter.allow(
-                client_ip, dedup_key=f"{client_ip}:{spectrum_key}"
+                client_ip,
+                dedup_key=f"{session_id or client_ip}:{spectrum_key}",
+                session_id=session_id,
             )
             if not allowed:
                 if stale_spec is not None:
