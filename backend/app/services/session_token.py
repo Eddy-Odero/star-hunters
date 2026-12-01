@@ -14,11 +14,15 @@ import hmac
 import os
 import secrets
 import time
+from typing import NewType
 
 SESSION_HEADER = "X-SH-Session"
 SESSION_TOKEN_TTL_SECONDS = 24 * 3600
 _VERSION = "v1"
 _SIG_HEX_CHARS = 32
+
+#: Nominal signed anonymous session token (zero runtime overhead over ``str``).
+SessionToken = NewType("SessionToken", str)
 
 
 class SessionTokenSigner:
@@ -36,13 +40,15 @@ class SessionTokenSigner:
         msg = f"{_VERSION}.{session_id}.{issued_at}".encode()
         return hmac.new(self._secret, msg, hashlib.sha256).hexdigest()[:_SIG_HEX_CHARS]
 
-    def mint(self, now: float | None = None) -> str:
+    def mint(self, now: float | None = None) -> SessionToken:
         """Return a fresh signed token with a new random session ID."""
         issued_at = int(time.time() if now is None else now)
         session_id = secrets.token_hex(8)
-        return f"{_VERSION}.{session_id}.{issued_at}.{self._sign(session_id, issued_at)}"
+        return SessionToken(
+            f"{_VERSION}.{session_id}.{issued_at}.{self._sign(session_id, issued_at)}"
+        )
 
-    def verify(self, token: str | None, now: float | None = None) -> str | None:
+    def verify(self, token: SessionToken | str | None, now: float | None = None) -> str | None:
         """Return the session ID for a valid, unexpired token, else ``None``."""
         if not token or len(token) > 128:
             return None
